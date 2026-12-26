@@ -16,6 +16,19 @@ import (
 	"github.com/Podiom/Podiom/internal/store"
 )
 
+func TestEnrichLegacyProjectIDsSkipsTaskLookup(t *testing.T) {
+	sessions := []store.Session{
+		{TaskID: "task", ProjectID: "selected"},
+		{Origin: store.OriginWeb},
+	}
+	// No store is needed when every linked session already has a project.
+	c := &Core{}
+	c.enrichLegacyProjectIDs(t.Context(), sessions)
+	if sessions[0].ProjectID != "selected" || sessions[1].ProjectID != "" {
+		t.Fatalf("unexpected project IDs: %+v", sessions)
+	}
+}
+
 func TestAutoArchiveInactiveSessionsProtectsActiveAndPlanGatedSessions(t *testing.T) {
 	ctx := context.Background()
 	c, _, cleanup := newTestCoreAdapter(t)

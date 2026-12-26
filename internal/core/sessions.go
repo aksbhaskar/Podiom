@@ -257,18 +257,22 @@ func (c *Core) ListSessions(ctx context.Context) ([]store.Session, error) {
 }
 
 func (c *Core) enrichLegacyProjectIDs(ctx context.Context, sessions []store.Session) {
-	tasks, err := c.store.ListTasks(ctx)
-	if err != nil {
-		return // sessions are still usable without project enrichment
-	}
-	projectByTask := make(map[string]string, len(tasks))
-	for _, t := range tasks {
-		projectByTask[t.ID] = t.ProjectID
-	}
+	var projectByTask map[string]string
 	for i := range sessions {
-		if sessions[i].ProjectID == "" && sessions[i].TaskID != "" {
-			sessions[i].ProjectID = projectByTask[sessions[i].TaskID]
+		if sessions[i].ProjectID != "" || sessions[i].TaskID == "" {
+			continue
 		}
+		if projectByTask == nil {
+			tasks, err := c.store.ListTasks(ctx)
+			if err != nil {
+				return // sessions are still usable without project enrichment
+			}
+			projectByTask = make(map[string]string, len(tasks))
+			for _, t := range tasks {
+				projectByTask[t.ID] = t.ProjectID
+			}
+		}
+		sessions[i].ProjectID = projectByTask[sessions[i].TaskID]
 	}
 }
 
