@@ -45,6 +45,9 @@ pnpm-debug.log*
 # Local runtime data (should live under ~/.podiom, never in-repo)
 /.podiom/
 /.claude/settings.local.json
+AGENTS.md
+.Codex/
+settings.local.json
 
 # Scratch / coverage output
 /tmp/
