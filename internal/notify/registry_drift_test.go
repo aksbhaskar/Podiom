@@ -155,7 +155,7 @@ func TestNotificationTypeLiteralsStayInRegistry(t *testing.T) {
 			return err
 		}
 		for _, prefix := range allowed {
-			if strings.HasPrefix(rel, prefix) {
+			if strings.HasPrefix(filepath.ToSlash(rel), prefix) {
 				return nil
 			}
 		}
