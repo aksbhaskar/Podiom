@@ -188,7 +188,10 @@ func (s *Server) handleGoals(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		items := make([]goalListItem, 0, len(goals))
-		for _, g := range goals {
+		// Bound SQLite parameters even when the unfiltered list is large.
+		const countBatchSize = 500
+		var counts map[string]int
+		for i, g := range goals {
 			pending, err := s.core.PendingGoalRateLimit(r.Context(), g.ID)
 			if err != nil {
 				writeJSON(w, nil, err)
@@ -199,12 +202,15 @@ func (s *Server) handleGoals(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, nil, err)
 				return
 			}
-			openActions, err := s.core.CountOpenGoalActionItems(r.Context(), g.ID)
-			if err != nil {
-				writeJSON(w, nil, err)
-				return
+			if i%countBatchSize == 0 {
+				batch := goals[i:min(i+countBatchSize, len(goals))]
+				counts, err = s.core.OpenGoalActionCounts(r.Context(), batch)
+				if err != nil {
+					writeJSON(w, nil, err)
+					return
+				}
 			}
-			items = append(items, goalListItem{Goal: g, PendingRateLimit: pending, PendingQuestion: question, OpenActionItems: openActions, Usage: s.goalUsageEstimate(r.Context(), g.ID)})
+			items = append(items, goalListItem{Goal: g, PendingRateLimit: pending, PendingQuestion: question, OpenActionItems: counts[g.ID], Usage: s.goalUsageEstimate(r.Context(), g.ID)})
 		}
 		writeJSON(w, items, nil)
 	case http.MethodPost:

@@ -124,9 +124,9 @@ func (c *Core) ListRespondedGoalActionItems(ctx context.Context, goalID string, 
 	return c.store.ListRespondedGoalActionItems(ctx, goalID, limit)
 }
 
-// CountOpenGoalActionItems reports how many action items a goal is waiting on.
-func (c *Core) CountOpenGoalActionItems(ctx context.Context, goalID string) (int, error) {
-	return c.store.CountOpenGoalActionItems(ctx, goalID)
+// OpenGoalActionCounts reports the open action count for each listed goal.
+func (c *Core) OpenGoalActionCounts(ctx context.Context, goals []store.Goal) (map[string]int, error) {
+	return c.store.OpenGoalActionCounts(ctx, goals)
 }
 
 // goalActionVerdicts renders each verdict the way the user chose it, so the

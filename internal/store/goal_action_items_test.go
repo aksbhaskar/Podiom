@@ -78,6 +78,29 @@ func TestGoalActionItemLifecycle(t *testing.T) {
 	}
 }
 
+func TestOpenGoalActionCounts(t *testing.T) {
+	ctx := context.Background()
+	db := openGoalStore(t)
+	if _, err := db.db.ExecContext(ctx, `
+		INSERT INTO goals (id, title, lead_agent) VALUES
+			('first', 'Launch', 'atlas'), ('second', 'Review', 'atlas'), ('other', 'Later', 'atlas');
+		INSERT INTO goal_action_items (id, goal_id, title, status) VALUES
+			('a', 'first', 'A', 'open'), ('b', 'first', 'B', 'open'),
+			('c', 'first', 'C', 'done'), ('d', 'second', 'D', 'blocked'),
+			('e', 'other', 'E', 'open');`); err != nil {
+		t.Fatal(err)
+	}
+
+	goals := []Goal{{ID: "second"}, {ID: "first"}}
+	counts, err := db.OpenGoalActionCounts(ctx, goals)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, ok := counts["second"]; !ok || n != 0 || counts["first"] != 2 || len(counts) != 2 {
+		t.Fatalf("open counts = %v, want first=2 and second=0 only", counts)
+	}
+}
+
 // Open items are the review prompt's nag list, so their order must be stable and
 // oldest-first — the longest-waiting ask leads the carousel too.
 func TestGoalActionItemsListOldestFirst(t *testing.T) {
