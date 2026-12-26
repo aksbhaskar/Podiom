@@ -171,6 +171,48 @@ func countNotifications(t *testing.T, db *store.Store) int {
 	return n
 }
 
+type displayReadStore struct {
+	EngineStore
+	sessions, goals int
+}
+
+func (s *displayReadStore) GetSession(context.Context, string) (store.Session, error) {
+	s.sessions++
+	return store.Session{AgentName: "Alex"}, nil
+}
+
+func (s *displayReadStore) GetGoal(context.Context, string) (store.Goal, error) {
+	s.goals++
+	return store.Goal{Title: "Release"}, nil
+}
+
+func TestNotificationDisplayReads(t *testing.T) {
+	for _, tc := range []struct {
+		kind            string
+		sessions, goals int
+	}{
+		{TypeScheduleStarted, 0, 0},
+		{TypeScheduleSucceeded, 0, 0},
+		{TypeScheduleFailed, 0, 0},
+		{TypeGoalProgress, 0, 1},
+		{TypeGoalMetricChanged, 0, 1},
+		{TypeGoalPlanChanged, 0, 1},
+		{TypeGoalRunStarted, 1, 1},
+	} {
+		db := &displayReadStore{}
+		e := Engine{store: db}
+		ev := Event{Type: tc.kind, ScheduleName: "Daily", GoalID: "g", SessionID: "s"}
+		title, body := render(ev, e.resolveNames(context.Background(), ev))
+		wantTitle, wantBody := render(ev, displayNames{Schedule: "Daily", Goal: "Release", Agent: "Alex"})
+		if title != wantTitle || body != wantBody {
+			t.Errorf("%s rendered %q / %q, want %q / %q", tc.kind, title, body, wantTitle, wantBody)
+		}
+		if db.sessions != tc.sessions || db.goals != tc.goals {
+			t.Errorf("%s session and goal reads = %d, %d, want %d, %d", tc.kind, db.sessions, db.goals, tc.sessions, tc.goals)
+		}
+	}
+}
+
 func TestEnginePersistsAndBroadcastsNotification(t *testing.T) {
 	ch := &fakeChannel{name: "webpush"}
 	e, db, rec := newTestEngine(t, ch)

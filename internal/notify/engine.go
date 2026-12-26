@@ -493,7 +493,14 @@ func (e *Engine) maybePrune(ctx context.Context) {
 func (e *Engine) resolveNames(ctx context.Context, ev Event) displayNames {
 	var names displayNames
 	names.Schedule = ev.ScheduleName
-	if ev.AgentName == "" && ev.SessionID != "" {
+	needsSession := ev.AgentName == "" && ev.SessionID != ""
+	switch ev.Type {
+	case TypeScheduleStarted, TypeScheduleSucceeded, TypeScheduleFailed:
+		return names
+	case TypeGoalProgress, TypeGoalMetricChanged, TypeGoalPlanChanged:
+		needsSession = false
+	}
+	if needsSession {
 		if sess, err := e.store.GetSession(ctx, ev.SessionID); err == nil {
 			names.Agent = sess.AgentName
 		}
