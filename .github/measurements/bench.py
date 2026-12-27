@@ -1,4 +1,4 @@
-"""Measure a disposable Podiom checkout using the CI web test command on Linux."""
+"""Compare isolated Vitest forks and threads in a disposable Linux CI checkout."""
 import hashlib
 import json
 import math
@@ -27,7 +27,21 @@ COUNTS = {"src/lib/" + name + ".test.ts": n for name, n in {
 }.items()}
 COUNTS["src/pages/skills/shared.test.ts"] = 21
 FILES = list(COUNTS)
-ORDER = ["base"] * 10 + ["base", "cold", "cold", "base"] * 2
+BLOCK = ["forks", "threads", "threads", "forks"]
+ORDER = BLOCK * 5
+N = len(ORDER)
+SENTINELS = {
+    "base": "reports no endpoint before one is configured",
+    "markdown": "sanitizes scripts and inline event handlers",
+    "discovery": "the registered web fallback returns no instances",
+    "push": "registers after permission is granted",
+    "pushactions": "routes a pressed action from the plugin event",
+    "memory": "renders just now for timestamps under a minute old",
+    "reachability": "reports a timeout for the rejection of a real AbortSignal.timeout",
+    "deeplink": "uses localhost when no document is available",
+    "connection": "invalidates authentication, clears the endpoint, and forgets the address",
+    "http": "returns false when fetch rejects",
+}
 ORDERS = [("push", "pushactions"), ("connection", "http"), ("providers", "theme"),
           ("workspaceFiles", "deeplink"), ("memory", "reachability")]
 FILE_LINE = re.compile(r"^\s*✓ (src/[\w/]+\.test\.ts) \((\d+) tests\)(?: \d+ms)?\s*$")
@@ -92,19 +106,23 @@ def identities(report, web):
           and report["numTotalTestSuites"] == report["numPassedTestSuites"]
           and not any(report[k] for k in ("numFailedTests", "numPendingTests", "numTodoTests",
                                          "numFailedTestSuites", "numPendingTestSuites")), "case-status")
-    rows, counts = set(), {}
+    rows, counts, targeted = set(), {}, set()
     for result in report["testResults"]:
         file = Path(result["name"]).relative_to(web).as_posix()
         check(file not in counts and result["status"] == "passed" and not result["message"], "case-file")
         counts[file] = len(result["assertionResults"])
         for case in result["assertionResults"]:
             check(case["status"] == "passed" and not case["failureMessages"], "case-error")
+            name = Path(file).name.removesuffix(".test.ts")
+            if case["title"] == SENTINELS.get(name):
+                targeted.add(name)
             parts = [*case["ancestorTitles"], case["title"]]
             check(case["fullName"] == " ".join(parts), "case-path")
             key = json.dumps([file, *parts], ensure_ascii=False, separators=(",", ":"))
             check(key not in rows, "duplicate-case")
             rows.add(key)
     check(counts == COUNTS and len(rows) == 371, "case-counts")
+    check(targeted == set(SENTINELS), "targeted-cases")
     encoded = json.dumps(sorted(rows), ensure_ascii=False, separators=(",", ":")).encode()
     check(hashlib.sha256(encoded).hexdigest() == IDS, "case-identity")
     return IDS
@@ -156,17 +174,24 @@ def reverse_seed(order):
     raise Reject("reverse-seed")
 
 
-def sample(sid):
-    rss = 0
+def sample(sid, proportional=False):
+    rss = pss = 0
     for p in Path("/proc").iterdir():
         if not p.name.isdigit():
             continue
         try:
-            if os.getsid(int(p.name)) == sid:
-                rss += int((p / "statm").read_bytes().split()[1])
+            if os.getsid(int(p.name)) != sid:
+                continue
+            rss += int((p / "statm").read_bytes().split()[1])
+            if proportional:
+                # A page shared between forks contributes a fraction to each.
+                for line in (p / "smaps_rollup").read_bytes().splitlines():
+                    if line.startswith(b"Pss:"):
+                        pss += int(line.split()[1])
+                        break
         except (OSError, IndexError):
             pass
-    return rss * os.sysconf("SC_PAGE_SIZE") // 1024
+    return rss * os.sysconf("SC_PAGE_SIZE") // 1024, pss
 
 
 def measure(cmd, app, env, deadline, row):
@@ -177,7 +202,7 @@ def measure(cmd, app, env, deadline, row):
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = monotonic()
     end = min(start + 100, deadline)
-    peak = next_sample = 0
+    peak = peak_pss = next_sample = next_pss = samples = 0
     with sp.Popen(cmd, cwd=app, env=env, start_new_session=True, stdin=sp.DEVNULL,
                   stdout=sp.PIPE, stderr=sp.STDOUT) as proc, selectors.DefaultSelector() as sel:
         try:
@@ -186,7 +211,13 @@ def measure(cmd, app, env, deadline, row):
                 now = monotonic()
                 check(now < end, "timeout")
                 if now >= next_sample:
-                    peak = max(peak, sample(proc.pid))
+                    rss, pss = sample(proc.pid, now >= next_pss)
+                    peak = max(peak, rss)
+                    if now >= next_pss:
+                        next_pss = now + .3
+                        if pss:
+                            samples += 1
+                            peak_pss = max(peak_pss, pss)
                     next_sample = now + .1
                 if not sel.select(max(0, min(next_sample, end) - monotonic())):
                     continue
@@ -204,9 +235,9 @@ def measure(cmd, app, env, deadline, row):
             row["exit"] = proc.wait(timeout=max(0, end-monotonic()))
             row["wall_ms"] = round((monotonic()-start)*1000)
             after = resource.getrusage(resource.RUSAGE_CHILDREN)
-            row.update(times, peak_rss_kib=peak,
+            row.update(times, peak_rss_kib=peak, peak_pss_kib=peak_pss, pss_samples=samples,
                        cpu_ms=round(1000*(after.ru_utime+after.ru_stime-before.ru_utime-before.ru_stime)))
-            check(sample(proc.pid) == 0, "orphan")
+            check(sample(proc.pid)[0] == 0, "orphan")
         except BaseException:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -225,29 +256,60 @@ def private_env(tmp):
                 npm_config_audit="false", npm_config_fund="false", npm_config_update_notifier="false")
 
 
-def invalidation(tmp, env):
-    cache = tmp / "control-cache"
-    js = tmp / "control.cjs"
-    for version in ("before", "after!"):
-        js.write_text(f'process.stdout.write("{version}")\n', encoding="utf-8")
-        check(capture(["node", str(js)], tmp, dict(env, NODE_COMPILE_CACHE=str(cache)))
-              == version.encode() and any(f.is_file() for f in cache.rglob("*")), "invalidation")
+# This extra reporter is loaded only on the four serial correctness runs.
+REPORTER = """
+import { writeFileSync } from "node:fs"
+export default class Workers {
+  onInit(ctx) { this.ctx = ctx }
+  onTestRunEnd(modules, errors) {
+    const files = modules.map(m => ({
+      file: m.relativeModuleId, id: m.diagnostic().workerId, pool: m.task.pool,
+      vite: m.task.viteEnvironment, isolated: m.project.config.isolate,
+      configured: m.project.config.pool, concurrency: m.project.config.maxWorkers,
+      clean: [...m.children.allTests()].every(t => {
+        const d = t.diagnostic()
+        return t.result().state === "passed" && d && !d.retryCount && !d.repeatCount && !d.flaky
+      })
+    }))
+    writeFileSync(process.env.WORKER_REPORT, JSON.stringify({
+      files, errors: errors.length, spawned: this.ctx.state.workersSpawned
+    }))
+  }
+}
+"""
+
+
+def workers(report, arm):
+    files = report["files"]
+    check(report["spawned"] == 26 and report["errors"] == 0 and len(files) == 26
+          and {d["file"] for d in files} == set(FILES), "workers")
+    check({d["id"] for d in files} == set(range(1, 27)), "worker-reuse")
+    for d in files:
+        dom = d["file"] in ("src/lib/base.test.ts", "src/lib/markdown.test.ts")
+        check(d["vite"] == ("client" if dom else "ssr"), "environment")
+        check(d["isolated"] is True and d["concurrency"] == 1
+              and d["pool"] == d["configured"] == arm and d["clean"] is True, "pool")
+    return dict(pool=arm, isolated_workers=26, client_files=2,
+                node_files=24, targeted_cases=len(SENTINELS))
 
 
 def trial(app, tmp, env, deadline, row):
-    cache = tmp / "bytecode"
-    cache.mkdir(mode=0o700)
-    check(not any(cache.iterdir()), "cache-primed")
     summary = tmp / "summary.md"
     env = dict(env, GITHUB_STEP_SUMMARY=str(summary), TMPDIR=str(tmp), HOME=str(tmp))
-    if row["arm"] == "cold":
-        env["NODE_COMPILE_CACHE"] = str(cache)
+    check("NODE_COMPILE_CACHE" not in env and "NODE_OPTIONS" not in env, "environment")
     cmd = ["npm", "test", "-w", "web"]
-    report = tmp / "cases.json"
+    flags = ["--pool=threads"] if row["arm"] == "threads" else []
+    report, guard = tmp / "cases.json", tmp / "workers.json"
     if row["seed"]:
-        cmd.extend(["--", "--maxWorkers=1", "--sequence.shuffle.files",
-                    "--sequence.seed=" + str(row["seed"]), "--reporter=default",
-                    "--reporter=json", "--outputFile.json=" + str(report)])
+        reporter = tmp / "workers.mjs"
+        reporter.write_text(REPORTER, encoding="utf-8")
+        env["WORKER_REPORT"] = str(guard)
+        flags.extend(["--maxWorkers=1", "--sequence.shuffle.files",
+                      "--sequence.seed=" + str(row["seed"]), "--reporter=default",
+                      "--reporter=json", "--outputFile.json=" + str(report),
+                      "--reporter=" + str(reporter)])
+    if flags:
+        cmd.extend(["--", *flags])
     # The default sequencer reorders files based on previous timings.
     histories = [p / "node_modules/.vite/vitest" for p in (app, app / "web")]
     check(all(not p.exists() and p.resolve().is_relative_to(app) for p in histories), "prior-history")
@@ -266,6 +328,7 @@ def trial(app, tmp, env, deadline, row):
     if row["seed"]:
         check(f'Running tests with seed "{row["seed"]}"' in lines, "seed")
         row["ids"] = identities(json.loads(report.read_bytes()), app / "web")
+        row["guard"] = workers(json.loads(guard.read_bytes()), row["arm"])
     else:
         expected = ["✅ **26 passes** · 26 total", "✅ **371 passes** · 371 total"]
         text = summary.read_text(encoding="utf-8")
@@ -276,16 +339,15 @@ def trial(app, tmp, env, deadline, row):
     recorded = json.loads(results[0].read_bytes())["projects"][""]["files"]
     check(set(recorded) == set(COUNTS) and all(x["failed"] is False for x in recorded.values()),
           "history-files")
-    sizes = [p.stat().st_size for p in cache.rglob("*") if p.is_file()]
-    row.update(cache_files=len(sizes), cache_bytes=sum(sizes))
 
 
 def validate_row(row, arm, seed):
-    numeric = ["wall_ms", "cpu_ms", "peak_rss_kib", "banner_ms", "first_file_ms", "vitest_ms"]
+    numeric = ["wall_ms", "cpu_ms", "peak_rss_kib", "banner_ms", "first_file_ms", "vitest_ms",
+               "peak_pss_kib", "pss_samples"]
     required = {"index", "arm", "seed", "order", "passes", "exit", "worker_startup_ms",
-                "cache_files", "cache_bytes", *numeric}
+                *numeric}
     if seed:
-        required.add("ids")
+        required.update(("ids", "guard"))
     check(set(row) == required and row["arm"] == arm and row["seed"] == seed and row["exit"] == 0,
           "trial")
     check(row["passes"] == 371 and sorted(row["order"]) == list(range(26)), "coverage")
@@ -294,10 +356,12 @@ def validate_row(row, arm, seed):
           and row["vitest_ms"] <= row["wall_ms"] + 10, "measurements")
     startup = row["worker_startup_ms"]
     check(startup is None or (type(startup) is int and 0 < startup <= row["wall_ms"]), "startup")
-    sizes = [row["cache_files"], row["cache_bytes"]]
-    check(all(type(n) is int and n >= 0 for n in sizes)
-          and (min(sizes) > 0 if arm == "cold" else max(sizes) == 0), "cache")
-    check(not seed or row["ids"] == IDS, "case-pin")
+    check(row["pss_samples"] >= 3 and row["peak_pss_kib"] <= row["peak_rss_kib"] * 1.1,
+          "proportional-memory")
+    if seed:
+        check(row["ids"] == IDS, "case-pin")
+        check(row["guard"] == dict(pool=arm, isolated_workers=26, client_files=2,
+                                  node_files=24, targeted_cases=len(SENTINELS)), "parity")
 
 
 def versions(node, npm):
@@ -305,43 +369,41 @@ def versions(node, npm):
           and re.fullmatch(r"\d+\.\d+\.\d+", npm), "versions")
 
 
-
 def validate(doc):
-    check(set(doc) == {"revision", "tree", "test_ids", "node", "npm", "platform", "invalidation",
+    check(set(doc) == {"revision", "tree", "test_ids", "node", "npm", "platform", "experiment",
                        "cpus", "trials", "status", "elapsed_ms"}, "schema")
     check(doc["status"] == "complete" and doc["revision"] == BASE and doc["tree"] == TREE
-          and doc["test_ids"] == IDS and doc["platform"] == "linux" and doc["invalidation"] is True
-          and type(doc["cpus"]) is int and doc["cpus"] > 0, "source")
+          and doc["test_ids"] == IDS and doc["platform"] == "linux"
+          and doc["experiment"] == "isolated-threads" and type(doc["cpus"]) is int
+          and doc["cpus"] > 0, "source")
     versions(doc["node"], doc["npm"])
     rows = doc["trials"]
-    check(len(rows) == 22 and sum(r["wall_ms"] for r in rows) <= doc["elapsed_ms"] <= 1080000, "budget")
-    for i, row in enumerate(rows):
+    check(len(rows) == N + 4 and sum(r["wall_ms"] for r in rows) <= doc["elapsed_ms"] <= 1080000, "budget")
+    for i, (row, arm) in enumerate(zip(rows, ORDER + BLOCK)):
         check(row["index"] == i + 1, "run-order")
-        if i < 18:
-            validate_row(row, ORDER[i], 0)
-        else:
-            validate_row(row, ("base", "cold", "cold", "base")[i-18],
-                         7 if i < 20 else reverse_seed(rows[18]["order"]))
-    for i in (18, 19):
+        seed = 0 if i < N else (7 if i < N + 2 else reverse_seed(rows[N]["order"]))
+        validate_row(row, arm, seed)
+    for i in (N, N+1):
         check(directions(rows[i+2]["order"]) == [not x for x in directions(rows[i]["order"])],
               "file-order")
     return compare(rows)
 
 
 def compare(rows):
-    result = {"baseline_wall_ms": [r["wall_ms"] for r in rows[:10]], "pairs": {}}
-    pairs = [sorted(rows[i:i+2], key=lambda r: r["arm"]) for i in range(10, 18, 2)]
-    for k in ("wall_ms", "cpu_ms", "peak_rss_kib", "banner_ms", "first_file_ms",
+    pairs = [sorted(rows[i:i+2], key=lambda r: r["arm"]) for i in range(0, N, 2)]
+    metrics = {}
+    for k in ("wall_ms", "cpu_ms", "peak_rss_kib", "peak_pss_kib", "banner_ms", "first_file_ms",
               "worker_startup_ms", "vitest_ms"):
         values = [(a[k], b[k]) for a, b in pairs]
-        if any(None in v for v in values):
+        if any(None in pair for pair in values):
             continue
         left, right = zip(*values)
-        result["pairs"][k] = dict(base_median=statistics.median(left), cold_median=statistics.median(right),
-                                  base_max=max(left), cold_max=max(right), wins=sum(b < a for a, b in values),
-                                  reductions_pct=[round(100*(1-b/a), 2) for a, b in values])
-    result["max_cache_bytes"] = max(r["cache_bytes"] for r in rows[10:18])
-    return result
+        pct = [round(100*(1-b/a), 2) for a, b in values]
+        metrics[k] = dict(forks_median=statistics.median(left), threads_median=statistics.median(right),
+                          forks_max=max(left), threads_max=max(right), wins=sum(b < a for a, b in values),
+                          paired_median_pct=statistics.median(pct), reductions_pct=pct,
+                          forks_first_pct=statistics.median(pct[::2]), threads_first_pct=statistics.median(pct[1::2]))
+    return {"pairs": metrics, "timed_pairs": len(pairs), "parity_runs": len(rows)-N}
 
 
 def run(app, out):
@@ -350,6 +412,7 @@ def run(app, out):
     check(not out.exists() and not out.is_symlink() and not out.is_relative_to(app), "output")
     rows = []
     doc = dict(revision=BASE, tree=TREE, test_ids=IDS, platform="linux", trials=rows,
+               experiment="isolated-threads",
                status="preflight", cpus=len(os.sched_getaffinity(0)))
     def save():
         doc["elapsed_ms"] = round((monotonic() - start)*1000)
@@ -365,22 +428,15 @@ def run(app, out):
             versions(node, npm)
             doc.update(node=node, npm=npm, status="running")
             save()
-            for index, arm in enumerate(ORDER + ["base", "cold", "cold", "base"]):
-                if index == 10:
-                    check(all(r.get("exit") == 0 for r in rows), "baseline-failed")
-                    invalidation(root, env)
-                    doc["invalidation"] = True
-                seed = 0 if index < 18 else (7 if index < 20 else reverse_seed(rows[18]["order"]))
+            for index, arm in enumerate(ORDER + BLOCK):
+                seed = 0 if index < N else (7 if index < N + 2 else reverse_seed(rows[N]["order"]))
                 row = dict(index=index+1, arm=arm, seed=seed)
                 rows.append(row)
-                try:
-                    with tempfile.TemporaryDirectory(dir=root) as test:
-                        trial(app, Path(test), env, start + LIMIT, row)
-                    validate_row(row, arm, seed)
-                except Reject as exc:
-                    if index >= 10 or str(exc) != "command":
-                        raise
-                verify(app, blobs, full=index == 21)
+                # Keep the temporary reporter inside Vite's workspace for the serial runs.
+                with tempfile.TemporaryDirectory(prefix=".vitest-check-", dir=app if seed else root) as test:
+                    trial(app, Path(test), env, start + LIMIT, row)
+                validate_row(row, arm, seed)
+                verify(app, blobs, full=index == N+3)
                 save()
                 print(index + 1, arm, row["wall_ms"], "ms", flush=True)
         doc["status"] = "complete"

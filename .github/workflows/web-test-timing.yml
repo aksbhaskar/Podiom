@@ -40,7 +40,7 @@ jobs:
         working-directory: app
         run: npm run check -w web
 
-      - name: Compare cold and repeated runs
+      - name: Compare isolated process and thread pools
         run: |
           python3 -IB probe/.github/measurements/bench.py "$GITHUB_WORKSPACE/app" "$RUNNER_TEMP/results.json"
 
