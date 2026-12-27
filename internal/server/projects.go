@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -485,6 +486,8 @@ type taskStartRequest struct {
 	Unattended bool `json:"unattended,omitempty"`
 }
 
+const taskSessionBatchSize = 128
+
 func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	if s.core == nil {
 		http.Error(w, "core unavailable", http.StatusServiceUnavailable)
@@ -493,6 +496,10 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		tasks, err := s.core.ListTasks(r.Context())
+		if r.URL.Query().Get("board") == "1" {
+			writeJSON(w, map[string]any{"tasks": tasks, "session_batch_size": taskSessionBatchSize}, err)
+			return
+		}
 		writeJSON(w, tasks, err)
 	case http.MethodPost:
 		var req taskCreateRequest
@@ -537,6 +544,24 @@ func (s *Server) handleTask(w http.ResponseWriter, r *http.Request) {
 	id, action, _ := strings.Cut(rest, "/")
 	if id == "" {
 		http.Error(w, "task id is required", http.StatusBadRequest)
+		return
+	}
+
+	if id == "session-states" && action == "" && r.Method == http.MethodPost {
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		var ids []string
+		if err != nil || json.Unmarshal(body, &ids) != nil || len(ids) == 0 || len(ids) > taskSessionBatchSize {
+			http.Error(w, "invalid task session batch", http.StatusBadRequest)
+			return
+		}
+		for _, taskID := range ids {
+			if taskID == "" {
+				http.Error(w, "task id is required", http.StatusBadRequest)
+				return
+			}
+		}
+		states, err := s.core.Store().TaskSessionStates(r.Context(), ids)
+		writeJSON(w, states, err)
 		return
 	}
 

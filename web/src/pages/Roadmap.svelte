@@ -9,9 +9,10 @@
     listGoals,
     listProfiles,
     listProjects,
-    listTasks,
+    listRoadmapTasks,
     startTask,
     taskSession,
+    taskSessionStates,
     updateTask,
   } from "../lib/api";
   import AgentAvatar from "../lib/AgentAvatar.svelte";
@@ -23,7 +24,7 @@
   import { appendTranscript } from "../lib/voice";
   import type { RunTargetValue } from "../lib/RunTargetPicker.svelte";
   import { projectColor } from "../lib/theme";
-  import type { Agent, Goal, ProfileInfo, Project, Session, Task, TaskStatus } from "../lib/types";
+  import type { Agent, Goal, PlanState, ProfileInfo, Project, Task, TaskStatus } from "../lib/types";
   import ConfirmModal from "../lib/ConfirmModal.svelte";
   import WorkspaceFileLinks from "../lib/WorkspaceFileLinks.svelte";
 
@@ -58,8 +59,9 @@
   let openCard = $state<Task | null>(null);
   let busy = $state(false);
   let activeColumn = $state<TaskStatus>("backlog");
-  let taskHasSession = $state<Record<string, boolean>>({});
-  let taskSessions = $state<Record<string, Session | null>>({});
+  let sessionStates = $state<Record<string, PlanState | null>>({});
+  let loadError = $state<string | null>(null);
+  let loadVersion = 0;
   let busyDescribe = $state("");
 
   // Task delete confirmation.
@@ -116,20 +118,21 @@
   });
 
   async function load() {
+    const version = ++loadVersion;
     try {
-      const [nextTasks, nextProjects, nextProfiles, nextGoals] = await Promise.all([listTasks(), listProjects(), listProfiles(), listGoals()]);
-      const sessionPairs = await Promise.all(
-        nextTasks.map(async (task) => [task.ID, await taskSession(task.ID)] as const),
-      );
+      const [board, nextProjects, nextProfiles, nextGoals] = await Promise.all([listRoadmapTasks(), listProjects(), listProfiles(), listGoals()]);
+      if (version !== loadVersion) return;
+      const states = await taskSessionStates(board);
+      if (version !== loadVersion) return;
       projects = nextProjects;
       goals = nextGoals;
       profiles = nextProfiles;
-      taskSessions = Object.fromEntries(sessionPairs);
-      taskHasSession = Object.fromEntries(sessionPairs.map(([id, session]) => [id, Boolean(session)]));
-      tasks = nextTasks;
+      sessionStates = states;
+      tasks = board.tasks;
+      loadError = null;
       if (!ntAgent && agents.length) ntAgent = agents[0].Name;
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      if (version === loadVersion) loadError = e instanceof Error ? e.message : String(e);
     }
   }
 
@@ -169,11 +172,7 @@
   }
 
   function hasSession(task: Task): boolean {
-    return taskHasSession[task.ID] ?? false;
-  }
-
-  function linkedSession(task: Task): Session | null {
-    return taskSessions[task.ID] ?? null;
+    return sessionStates[task.ID] != null;
   }
 
   async function move(task: Task, status: TaskStatus) {
@@ -256,7 +255,7 @@
   function chip(task: Task): { label: string; bg: string; fg: string } {
     if (task.Status === "done") return { label: "✓ done", bg: "#E3F1EC", fg: "#3F7A5F" };
     if (task.Status === "in_progress") return { label: "● working", bg: "#E3F1EC", fg: "#2F6E60" };
-    if (task.Status === "review" && linkedSession(task)?.PlanState === "awaiting_approval") {
+    if (task.Status === "review" && sessionStates[task.ID] === "awaiting_approval") {
       return { label: "awaiting plan", bg: "#FBF1DD", fg: "#9A6E1E" };
     }
     if (task.Status === "review") return { label: "awaiting review", bg: "#EEEAFB", fg: "#5847B8" };
@@ -492,7 +491,7 @@
     <button class="head-cta" onclick={() => (creating = true)}>+ New task</button>
   </header>
 
-  {#if error}<div class="error-banner" style="margin-bottom:14px">{error}</div>{/if}
+  {#if error || loadError}<div class="error-banner" style="margin-bottom:14px">{error || loadError}</div>{/if}
 
   <div class="column-tabs" aria-label="Roadmap columns">
     {#each COLUMNS as col}
