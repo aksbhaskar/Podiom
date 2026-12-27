@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 )
@@ -51,6 +52,28 @@ func (s *Store) ListTasks(ctx context.Context) ([]Task, error) {
 	}
 	defer rows.Close()
 	return scanTasks(rows)
+}
+
+// TaskIDsByProject builds roadmaps in ListTasks order without loading task bodies.
+func (s *Store) TaskIDsByProject(ctx context.Context) (map[string][]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, project_id, plan_required FROM tasks ORDER BY created_at DESC, id DESC`)
+	if err != nil {
+		return nil, fmt.Errorf("list tasks: %w", err)
+	}
+	defer rows.Close()
+	byProject := map[string][]string{}
+	for rows.Next() {
+		var id, projectID string
+		// Reject invalid flags just as ListTasks does, even on unassigned tasks.
+		var planRequired bool
+		if err := rows.Scan(&id, &projectID, &planRequired); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(projectID) != "" {
+			byProject[projectID] = append(byProject[projectID], id)
+		}
+	}
+	return byProject, rows.Err()
 }
 
 // UpdateTask stores the mutable fields of a task (assignment, status, body,
