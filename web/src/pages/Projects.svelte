@@ -13,8 +13,8 @@
     githubDeviceStart,
     githubRepos,
     githubStatus,
-    getProjectInstructions,
     listProjects,
+    listProjectsForEditor,
     listTasks,
     syncProjectRepo,
     updateProject,
@@ -38,6 +38,7 @@
     onOpenChat = (_t: ChatTarget) => {},
   }: { agents?: Agent[]; onOpenChat?: (t: ChatTarget) => void } = $props();
 
+  let loadVersion = 0;
   let projects = $state<Project[]>([]);
   let tasks = $state<Task[]>([]);
   let error = $state<string | null>(null);
@@ -167,17 +168,31 @@
   }
 
   async function load() {
+    const version = ++loadVersion;
+    const savedBeforeLoad = instructionDraftsSaved;
     try {
-      [projects, tasks] = await Promise.all([listProjects(), listTasks()]);
+      const [editor, nextTasks] = await Promise.all([listProjectsForEditor(), listTasks()]);
+      if (version !== loadVersion) return;
+      projects = editor.projects;
+      tasks = nextTasks;
       drafts = Object.fromEntries(projects.map((p) => [p.id, p.description]));
-      const instructionInfos = await Promise.all(projects.map((p) => getProjectInstructions(p.id)));
-      instructionDrafts = Object.fromEntries(instructionInfos.map((info) => [info.project_id, info.instructions]));
-      instructionDraftsSaved = Object.fromEntries(instructionInfos.map((info) => [info.project_id, info.instructions]));
-      instructionPaths = Object.fromEntries(instructionInfos.map((info) => [info.project_id, info.path]));
+      const infos = await editor.loadInstructions();
+      if (version !== loadVersion) return;
+
+      // Preserve edits and saves made while the page was loading.
+      const saved = Object.fromEntries(infos.map((info) => [info.project_id, info.instructions]));
+      for (const id of Object.keys(saved)) {
+        if (savedBeforeLoad[id] !== instructionDraftsSaved[id]) saved[id] = instructionDraftsSaved[id];
+      }
+      instructionDrafts = Object.fromEntries(Object.keys(saved).map((id) => [
+        id, instructionDrafts[id] !== instructionDraftsSaved[id] ? instructionDrafts[id] : saved[id],
+      ]));
+      instructionDraftsSaved = saved;
+      instructionPaths = Object.fromEntries(infos.map((info) => [info.project_id, info.path]));
       gitDrafts = Object.fromEntries(projects.map((p) => [p.id, gitDraftFor(p)]));
       if (!writerAgent && agents.length) writerAgent = agents[0].Name;
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      if (version === loadVersion) error = e instanceof Error ? e.message : String(e);
     }
   }
 
