@@ -77,9 +77,48 @@ func TestTaskDescribeEndpointsReturnBody(t *testing.T) {
 	}
 }
 
+func TestProjectInstructionSnapshot(t *testing.T) {
+	paths, srv, cleanup := newAgentAPITestServer(t)
+	defer cleanup()
+	get := func(view string) *httptest.ResponseRecorder {
+		rr := httptest.NewRecorder()
+		srv.handleProjects(rr, httptest.NewRequest(http.MethodGet, "/api/projects?view="+view, nil))
+		return rr
+	}
+
+	writeConfig(t, paths.ProjectsYAML, "projects: [{id: demo, path: demo, instructions: old}]\n")
+	var editor struct {
+		Projects []projects.Project
+	}
+	if rr := get("editor"); rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &editor) != nil ||
+		len(editor.Projects) != 1 || editor.Projects[0].Instructions != "old" {
+		t.Fatalf("editor response = %d %s", rr.Code, rr.Body)
+	}
+
+	writeConfig(t, paths.ProjectsYAML, "projects:\n- id: demo\n  instructions: |\n    fresh\n    text\n- id: demo\n  instructions: other\n- id: blank\n")
+	var snapshot struct {
+		Path         string
+		Instructions map[string]string
+	}
+	rr := get("instructions")
+	if rr.Code != http.StatusOK || rr.Header().Get("Cache-Control") != "no-store" ||
+		json.Unmarshal(rr.Body.Bytes(), &snapshot) != nil || snapshot.Path != paths.ProjectsYAML ||
+		snapshot.Instructions["demo"] != "fresh\ntext\n" {
+		t.Fatalf("instruction response = %d %s", rr.Code, rr.Body)
+	}
+	if text, ok := snapshot.Instructions["blank"]; !ok || text != "" {
+		t.Fatalf("blank project instructions = %q, present = %v", text, ok)
+	}
+
+	writeConfig(t, paths.ProjectsYAML, "projects: [\n")
+	if rr := get("instructions"); rr.Code != http.StatusBadRequest {
+		t.Fatalf("malformed ledger = %d %s", rr.Code, rr.Body)
+	}
+}
+
 func TestProjectInstructionsEndpointReadsAndWrites(t *testing.T) {
 	ctx := context.Background()
-	_, srv, cleanup := newAgentAPITestServer(t)
+	paths, srv, cleanup := newAgentAPITestServer(t)
 	defer cleanup()
 
 	if _, err := srv.core.CreateProject(ctx, projects.Project{ID: "mission-control", Name: "Mission Control"}); err != nil {
@@ -96,7 +135,7 @@ func TestProjectInstructionsEndpointReadsAndWrites(t *testing.T) {
 	if err := json.NewDecoder(rr.Body).Decode(&got); err != nil {
 		t.Fatalf("decode initial: %v", err)
 	}
-	if got.ProjectID != "mission-control" || got.Instructions != "" || !strings.HasSuffix(got.Path, "/projects/projects.yaml") {
+	if got.ProjectID != "mission-control" || got.Instructions != "" || got.Path != paths.ProjectsYAML {
 		t.Fatalf("initial instructions = %+v", got)
 	}
 

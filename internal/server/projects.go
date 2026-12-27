@@ -33,7 +33,19 @@ func (s *Server) handleProjects(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
+		view := r.URL.Query().Get("view")
+		if view == "instructions" {
+			w.Header().Set("Cache-Control", "no-store")
+			snapshot, err := s.core.ListProjectInstructions()
+			writeJSON(w, snapshot, err)
+			return
+		}
 		list, err := s.core.ListProjects(r.Context())
+		if view == "editor" {
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, map[string]any{"projects": list}, err)
+			return
+		}
 		writeJSON(w, list, err)
 	case http.MethodPost:
 		var req projectCreateRequest

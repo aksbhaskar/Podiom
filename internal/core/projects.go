@@ -141,6 +141,27 @@ type ProjectInstructions struct {
 	Instructions string `json:"instructions"`
 }
 
+type ProjectInstructionSnapshot struct {
+	Path         string            `json:"path"`
+	Instructions map[string]string `json:"instructions"`
+}
+
+// ListProjectInstructions takes a fresh ledger snapshot without running Git
+// discovery a second time. Like Ledger.Get, the first entry for an ID wins.
+func (c *Core) ListProjectInstructions() (ProjectInstructionSnapshot, error) {
+	list, err := c.ledger.List()
+	if err != nil {
+		return ProjectInstructionSnapshot{}, err
+	}
+	text := make(map[string]string, len(list))
+	for _, p := range list {
+		if _, found := text[p.ID]; !found {
+			text[p.ID] = p.Instructions
+		}
+	}
+	return ProjectInstructionSnapshot{Path: c.paths.ProjectsYAML, Instructions: text}, nil
+}
+
 // ReadProjectInstructions returns the project instructions stored in
 // projects.yaml.
 func (c *Core) ReadProjectInstructions(projectID string) (ProjectInstructions, error) {

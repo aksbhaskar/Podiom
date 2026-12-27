@@ -725,6 +725,36 @@ export async function getProjectInstructions(id: string): Promise<ProjectInstruc
   return asJSON(await request(`/api/projects/${encodeURIComponent(id)}/instructions`));
 }
 
+export async function listProjectsForEditor() {
+  type Editor = { projects: Project[] };
+  const data = await asJSON<Editor | Project[] | null>(await request("/api/projects?view=editor", { cache: "no-store" }));
+  // Older servers ignore the view and return the original list.
+  const legacy = data === null || Array.isArray(data);
+  const projects = legacy ? data ?? [] : data.projects;
+  if (!Array.isArray(projects) || projects.some((p) => typeof p?.id !== "string" || !p.id)) {
+    throw new Error("Invalid project list");
+  }
+
+  async function loadInstructions(): Promise<ProjectInstructions[]> {
+    if (!projects.length) return [];
+    if (legacy) return Promise.all(projects.map((p) => getProjectInstructions(p.id)));
+
+    type Snapshot = { path: string; instructions: Record<string, string> };
+    const { path, instructions } = await asJSON<Snapshot>(await request("/api/projects?view=instructions", { cache: "no-store" }));
+    if (typeof path !== "string" || !path || !instructions || typeof instructions !== "object" || Array.isArray(instructions)) {
+      throw new Error("Invalid project instructions");
+    }
+    return projects.map(({ id }) => {
+      // Match strings.TrimSpace in ReadProjectInstructions for hand-edited IDs.
+      const project_id = id.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+      const text = instructions[project_id];
+      if (typeof text !== "string") throw new Error(`Missing instructions for project ${id}`);
+      return { project_id, path, instructions: text };
+    });
+  }
+  return { projects, loadInstructions };
+}
+
 export async function updateProjectInstructions(id: string, instructions: string): Promise<ProjectInstructions> {
   return asJSON(
     await request(`/api/projects/${encodeURIComponent(id)}/instructions`, {
