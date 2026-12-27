@@ -1,0 +1,54 @@
+name: Web test timing
+
+on:
+  push:
+    branches: [experiment/web-test-cache]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    if: github.repository == 'aksbhaskar/Podiom' && github.actor == 'aksbhaskar'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: probe
+          persist-credentials: false
+          sparse-checkout: |
+            .github/measurements
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 008736310dd6467e78ff033c08c940b1373054a7
+          path: app
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+          check-latest: true
+
+      - name: Install locked dependencies
+        working-directory: app
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Check types and imports
+        working-directory: app
+        run: npm run check -w web
+
+      - name: Compare cold and repeated runs
+        run: |
+          python3 -IB probe/.github/measurements/bench.py "$GITHUB_WORKSPACE/app" "$RUNNER_TEMP/results.json"
+
+      - name: Save only the measurements
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: web-test-timings
+          path: ${{ runner.temp }}/results.json
+          if-no-files-found: warn
+          retention-days: 7
