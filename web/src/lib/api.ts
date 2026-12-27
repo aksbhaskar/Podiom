@@ -890,6 +890,51 @@ export async function listTasks(): Promise<Task[]> {
   return (await asJSON<Task[] | null>(await request("/api/tasks"))) ?? [];
 }
 
+type RoadmapTasks = { tasks: Task[]; sessionBatchSize: number | null };
+
+export async function listRoadmapTasks(): Promise<RoadmapTasks> {
+  type Board = { tasks: Task[] | null; session_batch_size: number };
+  const data = await asJSON<Board | Task[] | null>(await request("/api/tasks?board=1"));
+  // Older daemons ignore the query and return the original list.
+  const legacy = data === null || Array.isArray(data);
+  const tasks = legacy ? data : data.tasks;
+  if (tasks !== null && (!Array.isArray(tasks) || tasks.some((task) => typeof task?.ID !== "string" || !task.ID))) {
+    throw new Error("Invalid roadmap task list");
+  }
+  if (!legacy && (!Number.isSafeInteger(data.session_batch_size) || data.session_batch_size < 1)) {
+    throw new Error("Invalid task session batch size");
+  }
+  return { tasks: tasks ?? [], sessionBatchSize: legacy ? null : data.session_batch_size };
+}
+
+export async function taskSessionStates({ tasks, sessionBatchSize }: RoadmapTasks): Promise<Record<string, PlanState | null>> {
+  if (sessionBatchSize === null) {
+    const pairs = await Promise.all(tasks.map(async ({ ID }) => {
+      const session = await taskSession(ID);
+      return [ID, session ? session.PlanState ?? "none" : null] as const;
+    }));
+    return Object.fromEntries(pairs);
+  }
+  const states: Record<string, PlanState | null> = Object.create(null);
+  for (let i = 0; i < tasks.length; i += sessionBatchSize) {
+    const ids = tasks.slice(i, i + sessionBatchSize).map((task) => task.ID);
+    const batch = await asJSON<Record<string, PlanState | null>>(
+      await request("/api/tasks/session-states", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(ids),
+      }),
+    );
+    if (!batch || typeof batch !== "object" || Array.isArray(batch)) throw new Error("Invalid task session states");
+    for (const id of ids) {
+      const state = batch[id];
+      if (state !== null && typeof state !== "string") throw new Error("Incomplete task session states");
+      states[id] = state;
+    }
+  }
+  return states;
+}
+
 export interface NewTaskRequest {
   project_id: string;
   title: string;

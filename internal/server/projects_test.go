@@ -20,6 +20,70 @@ import (
 	"github.com/Podiom/Podiom/internal/store"
 )
 
+func TestRoadmapSessionStates(t *testing.T) {
+	_, srv, cleanup := newAgentAPITestServer(t)
+	defer cleanup()
+	task := startTaskTestFixture(t, srv, "Preview")
+	db := srv.core.Store()
+	for _, session := range []store.Session{
+		{ID: "a", TaskID: task.ID, Origin: store.OriginRoadmap},
+		{ID: "z", TaskID: task.ID, Origin: store.OriginWeb, PlanState: store.PlanAwaitingApproval},
+		{ID: "other", TaskID: "plain", Origin: store.OriginWeb},
+	} {
+		session.AgentName = task.AssignedAgent
+		session.Provider = task.Provider
+		session.PermissionMode = "approve"
+		if _, err := db.CreateSession(context.Background(), session); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.DB().Exec(`UPDATE sessions SET created_at = '2026-01-01',
+		archived_at = CASE WHEN id = 'z' THEN '2026-01-02' ELSE '' END`); err != nil {
+		t.Fatal(err)
+	}
+
+	list := httptest.NewRecorder()
+	srv.handleTasks(list, httptest.NewRequest(http.MethodGet, "/api/tasks", nil))
+	board := httptest.NewRecorder()
+	srv.handleTasks(board, httptest.NewRequest(http.MethodGet, "/api/tasks?board=1", nil))
+	var data struct {
+		Tasks json.RawMessage `json:"tasks"`
+		Size  int             `json:"session_batch_size"`
+	}
+	if err := json.Unmarshal(board.Body.Bytes(), &data); err != nil || data.Size == 0 ||
+		!bytes.Equal(data.Tasks, bytes.TrimSpace(list.Body.Bytes())) {
+		t.Fatalf("board list = %s, original = %s", board.Body, list.Body)
+	}
+
+	post := func(body string) *httptest.ResponseRecorder {
+		rr := httptest.NewRecorder()
+		srv.handleTask(rr, httptest.NewRequest(http.MethodPost, "/api/tasks/session-states", strings.NewReader(body)))
+		return rr
+	}
+	body := fmt.Sprintf(`["plain",%q,"missing"]`, task.ID)
+	rr := post(body)
+	var states map[string]*store.PlanState
+	if err := json.Unmarshal(rr.Body.Bytes(), &states); err != nil || len(states) != 3 ||
+		states[task.ID] == nil || *states[task.ID] != store.PlanAwaitingApproval ||
+		states["plain"] == nil || *states["plain"] != store.PlanNone {
+		t.Fatalf("session states = %s", rr.Body)
+	}
+	if state, ok := states["missing"]; !ok || state != nil {
+		t.Fatalf("missing task should have an explicit null state, got %s", rr.Body)
+	}
+	for _, invalid := range []string{`[null]`, `["a"][]`, `[` + strings.Repeat(`"x",`, data.Size) + `"y"]`} {
+		if rr := post(invalid); rr.Code != http.StatusBadRequest {
+			t.Fatalf("invalid batch returned %d", rr.Code)
+		}
+	}
+	if _, err := db.DB().Exec(`UPDATE sessions SET auto_named = 2 WHERE id = 'a'`); err != nil {
+		t.Fatal(err)
+	}
+	if rr := post(body); rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "auto_named") {
+		t.Fatalf("invalid older session returned %d %s", rr.Code, rr.Body)
+	}
+}
+
 func TestTaskDescribeEndpointsReturnBody(t *testing.T) {
 	ctx := context.Background()
 	_, srv, cleanup := newAgentAPITestServer(t)

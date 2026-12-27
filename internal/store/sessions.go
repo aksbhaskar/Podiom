@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/Podiom/Podiom/internal/config"
 	"github.com/google/uuid"
@@ -160,16 +161,18 @@ func (s *Store) ListSessionsBySchedule(ctx context.Context, scheduleName string)
 	return sessions, rows.Err()
 }
 
-// ListSessionsByTask returns sessions started from a roadmap task, newest first.
-func (s *Store) ListSessionsByTask(ctx context.Context, taskID string) ([]Session, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT
+const taskSessionSelect = `SELECT
 		id, agent_name, name, description, auto_named, provider, profile, model, effort, permission_mode, origin,
 		COALESCE(schedule_id, ''), COALESCE(run_id, ''), COALESCE(task_id, ''), COALESCE(goal_id, ''), project_id, inherited_project_id, project_overridden, project_binding_revision, rolling_summary, provider_handle,
 		COALESCE(source_control_warning, ''), plan_state, plan_explicit, plan_file_path, plan_markdown, plan_submitted_at, plan_updated_at,
 		COALESCE(dreamed_at, ''), archived_at, COALESCE(context_tokens, 0), COALESCE(context_limit, 0),
 		COALESCE(usage_input_tokens, 0), COALESCE(usage_output_tokens, 0), COALESCE(usage_cache_read_tokens, 0), COALESCE(usage_cache_write_tokens, 0),
 		created_at, updated_at
-		FROM sessions WHERE task_id = ? ORDER BY created_at DESC, id DESC`, taskID)
+		FROM sessions`
+
+// ListSessionsByTask returns sessions started from a roadmap task, newest first.
+func (s *Store) ListSessionsByTask(ctx context.Context, taskID string) ([]Session, error) {
+	rows, err := s.db.QueryContext(ctx, taskSessionSelect+` WHERE task_id = ? ORDER BY created_at DESC, id DESC`, taskID)
 	if err != nil {
 		return nil, fmt.Errorf("list sessions for task %q: %w", taskID, err)
 	}
@@ -184,6 +187,41 @@ func (s *Store) ListSessionsByTask(ctx context.Context, taskID string) ([]Sessio
 		sessions = append(sessions, sess)
 	}
 	return sessions, rows.Err()
+}
+
+// TaskSessionStates returns the latest plan state per requested task. A nil
+// value means no session, distinct from a session with PlanNone.
+func (s *Store) TaskSessionStates(ctx context.Context, taskIDs []string) (map[string]*PlanState, error) {
+	states := make(map[string]*PlanState, len(taskIDs))
+	if len(taskIDs) == 0 {
+		return states, nil
+	}
+	args := make([]any, len(taskIDs))
+	for i, id := range taskIDs {
+		args[i] = id
+		states[id] = nil
+	}
+	rows, err := s.db.QueryContext(ctx, taskSessionSelect+` WHERE task_id IN (?`+strings.Repeat(",?", len(args)-1)+`)
+		ORDER BY task_id, created_at DESC, id DESC`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list task session states: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		// Match ListSessionsByTask's validation even for older sessions.
+		session, err := scanSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		if states[session.TaskID] == nil {
+			state := session.PlanState
+			states[session.TaskID] = &state
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return states, nil
 }
 
 // UpdateSessionSettings stores mutable per-session provider settings.
