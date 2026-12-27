@@ -23,7 +23,11 @@ var projectIDSlugRE = regexp.MustCompile(`[^a-z0-9]+`)
 
 // ListProjects returns the shared project ledger (§5.3).
 func (c *Core) ListProjects(ctx context.Context) ([]projects.Project, error) {
-	if err := c.syncProjectRoadmaps(ctx); err != nil {
+	byProject, err := c.store.TaskIDsByProject(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.ledger.SyncRoadmaps(byProject); err != nil {
 		return nil, err
 	}
 	list, err := c.ledger.List()

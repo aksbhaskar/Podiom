@@ -3,9 +3,43 @@ package store
 import (
 	"context"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 )
+
+func TestTaskIDsByProject(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "podiom.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if _, err := db.DB().ExecContext(ctx, `INSERT INTO tasks(id, project_id, title, status, created_at) VALUES
+		('z', 'one', 'older', 'done', '2025-01-01'),
+		('a', 'one', 'first', 'backlog', '2025-01-02'),
+		('b', 'one', 'second', 'review', '2025-01-02'),
+		('c', ' one ', 'padded', 'in_progress', '2025-01-01'),
+		('d', ?, 'unassigned', 'backlog', '2025-01-01')`, "\u2003"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.TaskIDsByProject(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]string{"one": {"b", "a", "z"}, " one ": {"c"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("roadmaps = %v, want %v", got, want)
+	}
+
+	if _, err := db.DB().ExecContext(ctx, `UPDATE tasks SET plan_required = 2 WHERE id = 'd'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.TaskIDsByProject(ctx); err == nil {
+		t.Fatal("expected invalid plan_required to stop the refresh")
+	}
+}
 
 func TestTaskCRUDAndDuePickup(t *testing.T) {
 	ctx := context.Background()
