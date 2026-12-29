@@ -48,6 +48,11 @@ func (c *Core) ListGoals(ctx context.Context, status string) ([]store.Goal, erro
 	return c.store.ListGoals(ctx, status)
 }
 
+// ListGoalsWithBadges returns the goal list with pending records and open counts.
+func (c *Core) ListGoalsWithBadges(ctx context.Context, status string) ([]store.GoalWithBadges, error) {
+	return c.store.ListGoalsWithBadges(ctx, status)
+}
+
 // GetGoal returns one goal.
 func (c *Core) GetGoal(ctx context.Context, id string) (store.Goal, error) {
 	return c.store.GetGoal(ctx, id)

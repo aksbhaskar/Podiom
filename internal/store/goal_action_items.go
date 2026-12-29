@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/google/uuid"
 )
@@ -84,47 +83,6 @@ func (s *Store) CountOpenGoalActionItems(ctx context.Context, goalID string) (in
 		return 0, fmt.Errorf("count open action items for goal %q: %w", goalID, err)
 	}
 	return n, nil
-}
-
-// OpenGoalActionCounts uses one indexed count per selected ID in a single query.
-func (s *Store) OpenGoalActionCounts(ctx context.Context, goals []Goal) (map[string]int, error) {
-	counts := make(map[string]int, len(goals))
-	if len(goals) == 0 {
-		return counts, nil
-	}
-	if len(goals) == 1 {
-		n, err := s.CountOpenGoalActionItems(ctx, goals[0].ID)
-		if err != nil {
-			return nil, err
-		}
-		counts[goals[0].ID] = n
-		return counts, nil
-	}
-
-	args := make([]any, len(goals))
-	for i := range goals {
-		args[i] = goals[i].ID
-	}
-	rows, err := s.db.QueryContext(ctx, `WITH selected(id) AS (VALUES (?)`+strings.Repeat(",(?)", len(args)-1)+`)
-		SELECT id, (SELECT COUNT(*) FROM goal_action_items
-			WHERE goal_id = selected.id AND status = 'open') AS open_items
-		FROM selected`, args...)
-	if err != nil {
-		return nil, fmt.Errorf("count open action items for goals: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id string
-		var n int
-		if err := rows.Scan(&id, &n); err != nil {
-			return nil, fmt.Errorf("scan open action count: %w", err)
-		}
-		counts[id] = n
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("count open action items for goals: %w", err)
-	}
-	return counts, nil
 }
 
 // RespondGoalActionItem records the user's verdict and note. Guarded on the open

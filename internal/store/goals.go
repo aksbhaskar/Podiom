@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"unicode/utf8"
 
 	"github.com/Podiom/Podiom/internal/config"
 	"github.com/google/uuid"
@@ -48,7 +49,7 @@ func (s *Store) CreateGoal(ctx context.Context, goal Goal) (Goal, error) {
 // GetGoal fetches a goal by ID.
 func (s *Store) GetGoal(ctx context.Context, id string) (Goal, error) {
 	row := s.db.QueryRowContext(ctx, goalSelect+` WHERE id = ?`, id)
-	goal, err := scanGoal(row)
+	goal, err := scanGoal(row, nil)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Goal{}, fmt.Errorf("goal %q: %w", id, ErrNotFound)
@@ -60,19 +61,129 @@ func (s *Store) GetGoal(ctx context.Context, id string) (Goal, error) {
 
 // ListGoals returns goals, newest first, optionally filtered by status.
 func (s *Store) ListGoals(ctx context.Context, status string) ([]Goal, error) {
-	query := goalSelect
-	var args []any
-	if status != "" {
-		query += ` WHERE status = ?`
-		args = append(args, status)
-	}
-	query += ` ORDER BY created_at DESC, id DESC`
+	filter, args := goalListFilter(status)
+	query := goalSelect + filter + ` ORDER BY created_at DESC, id DESC`
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list goals: %w", err)
 	}
 	defer rows.Close()
 	return scanGoals(rows)
+}
+
+func goalListFilter(status string) (string, []any) {
+	if status != "" {
+		return ` WHERE status = ?`, []any{status}
+	}
+	return "", nil
+}
+
+// GoalWithBadges contains the records shown beside a goal in the list.
+type GoalWithBadges struct {
+	Goal
+	OpenActionItems  int
+	PendingRateLimit *GoalRateLimitBlock
+	PendingQuestion  *AgentQuestion
+}
+
+// ListGoalsWithBadges reads goals and their badges from the same SQLite snapshot.
+// A read-only transaction avoids taking the store's usual immediate write lock.
+func (s *Store) ListGoalsWithBadges(ctx context.Context, status string) ([]GoalWithBadges, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	filter, args := goalListFilter(status)
+	rows, err := tx.QueryContext(ctx, `SELECT `+goalColumns+`,
+		(SELECT COUNT(*) FROM goal_action_items
+		 WHERE goal_id = goals.id AND status = 'open'), typeof(id) = 'text'
+		FROM goals`+filter+` ORDER BY created_at DESC, id DESC`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list goals: %w", err)
+	}
+	defer rows.Close()
+	var goals []GoalWithBadges
+	index := make(map[string]int)
+	for rows.Next() {
+		var open int
+		g, err := scanGoal(rows, &open)
+		if err != nil {
+			return nil, err
+		}
+		index[g.ID] = len(goals)
+		goals = append(goals, GoalWithBadges{Goal: g, OpenActionItems: open})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(goals) == 0 {
+		return nil, ctx.Err()
+	}
+
+	var limitsSQL, questionsSQL string
+	if len(goals) == 1 {
+		// Avoid two more scans of the goal list for a single match.
+		args = []any{goals[0].ID}
+		limitsSQL = goalRateLimitSelect + `
+			WHERE goal_id = ? AND status = 'pending'
+			ORDER BY created_at DESC, id DESC LIMIT 1`
+		questionsSQL = agentQuestionSelect + `
+			WHERE origin = 'goal' AND ref_id = ? AND status = 'pending'
+			ORDER BY created_at DESC, id DESC LIMIT 1`
+	} else {
+		// Decode only the newest pending rows. Preserve goal order even
+		// when several selected questions contain malformed JSON.
+		// Keep lookups keyed by goal even when ANALYZE saw all history
+		// under one ID and would otherwise rescan it for every goal.
+		selected := `WITH selected(gid, sort_time) AS (SELECT id, created_at FROM goals` + filter + `) `
+		const order = ` ORDER BY selected.sort_time DESC, selected.gid DESC`
+		limitsSQL = selected + goalRateLimitSelect + `
+			JOIN selected ON goal_rate_limits.rowid = (
+				SELECT rowid FROM goal_rate_limits INDEXED BY idx_goal_rate_limits_goal
+				WHERE goal_id = selected.gid AND status = 'pending'
+				ORDER BY created_at DESC, id DESC LIMIT 1)` + order
+		questionsSQL = selected + agentQuestionSelect + `
+			JOIN selected ON agent_questions.rowid = (
+				SELECT rowid FROM agent_questions INDEXED BY idx_agent_questions_ref
+				WHERE origin = 'goal' AND ref_id = selected.gid AND status = 'pending'
+				ORDER BY created_at DESC, id DESC LIMIT 1)` + order
+	}
+
+	rows, err = tx.QueryContext(ctx, limitsSQL, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list pending goal rate limits: %w", err)
+	}
+	limits, err := scanGoalRateLimitBlocks(rows)
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	for i := range limits {
+		goals[index[limits[i].GoalID]].PendingRateLimit = &limits[i]
+	}
+
+	rows, err = tx.QueryContext(ctx, questionsSQL, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list pending goal questions: %w", err)
+	}
+	questions, err := scanAgentQuestions(rows)
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	for i := range questions {
+		goals[index[questions[i].RefID]].PendingQuestion = &questions[i]
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return goals, nil
 }
 
 // UpdateGoal stores the mutable fields of a goal. Which fields a given caller
@@ -194,15 +305,17 @@ func (s *Store) SetGoalNextStep(ctx context.Context, id, step, why, at string) e
 	return nil
 }
 
-const goalSelect = `SELECT id, title, description, success_criteria, metrics_json, review_every,
+const goalColumns = `id, title, description, success_criteria, metrics_json, review_every,
 	lead_agent, project_id, COALESCE(provider, ''), COALESCE(profile, ''), COALESCE(model, ''), COALESCE(effort, ''),
 	COALESCE(lead_session_id, ''), status, COALESCE(next_review_at, ''), closing_report,
-	next_step, next_step_why, COALESCE(next_step_at, ''), created_at, updated_at FROM goals`
+	next_step, next_step_why, COALESCE(next_step_at, ''), created_at, updated_at`
+
+const goalSelect = `SELECT ` + goalColumns + ` FROM goals`
 
 func scanGoals(rows *sql.Rows) ([]Goal, error) {
 	var goals []Goal
 	for rows.Next() {
-		goal, err := scanGoal(rows)
+		goal, err := scanGoal(rows, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -211,10 +324,11 @@ func scanGoals(rows *sql.Rows) ([]Goal, error) {
 	return goals, rows.Err()
 }
 
-func scanGoal(row scanner) (Goal, error) {
+func scanGoal(row scanner, openCount *int) (Goal, error) {
 	var goal Goal
 	var metrics string
-	if err := row.Scan(
+	var textID bool
+	fields := []any{
 		&goal.ID,
 		&goal.Title,
 		&goal.Description,
@@ -236,8 +350,19 @@ func scanGoal(row scanner) (Goal, error) {
 		&goal.NextStepAt,
 		&goal.CreatedAt,
 		&goal.UpdatedAt,
-	); err != nil {
+		openCount,
+		&textID,
+	}
+	if openCount == nil {
+		fields = fields[:len(fields)-2]
+	}
+	if err := row.Scan(fields...); err != nil {
 		return Goal{}, err
+	}
+	// Badge lookups bind text IDs. A blob or invalid UTF-8 can alias
+	// a different goal when converted to a string or encoded as JSON.
+	if openCount != nil && (!textID || !utf8.ValidString(goal.ID)) {
+		return Goal{}, fmt.Errorf("invalid goal ID")
 	}
 	if err := json.Unmarshal([]byte(metrics), &goal.Metrics); err != nil {
 		return Goal{}, fmt.Errorf("goal %q metrics: %w", goal.ID, err)

@@ -124,11 +124,6 @@ func (c *Core) ListRespondedGoalActionItems(ctx context.Context, goalID string, 
 	return c.store.ListRespondedGoalActionItems(ctx, goalID, limit)
 }
 
-// OpenGoalActionCounts reports the open action count for each listed goal.
-func (c *Core) OpenGoalActionCounts(ctx context.Context, goals []store.Goal) (map[string]int, error) {
-	return c.store.OpenGoalActionCounts(ctx, goals)
-}
-
 // goalActionVerdicts renders each verdict the way the user chose it, so the
 // timeline and the review prompt say the same thing the buttons did.
 var goalActionVerdicts = map[store.GoalActionItemStatus]string{
