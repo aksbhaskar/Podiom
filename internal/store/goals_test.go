@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +19,120 @@ func openGoalStore(t *testing.T) *Store {
 	}
 	t.Cleanup(func() { db.Close() })
 	return db
+}
+
+func TestListGoalsWithBadges(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	db := openGoalStore(t)
+	db.db.SetMaxOpenConns(1)
+	if _, err := db.db.ExecContext(ctx, `
+		PRAGMA reverse_unordered_selects = ON;
+		INSERT INTO goals (id, title, lead_agent, status, created_at) VALUES
+			('a', 'First', 'atlas', 'active', '2026-01-01'),
+			('b', 'Second', 'atlas', 'paused', '2026-01-02'),
+			('c', 'Third', 'atlas', 'active', '2026-01-01');
+		INSERT INTO goal_action_items (id, goal_id, title, status) VALUES
+			('1', 'a', 'A', 'open'), ('2', 'a', 'B', 'open'), ('3', 'a', 'C', 'done'),
+			('4', 'c', 'D', 'blocked'), ('5', 'b', 'E', 'open');
+		INSERT INTO goal_rate_limits (id, goal_id, session_id, run_id, phase, provider, status, created_at) VALUES
+			('r1', 'a', 's1', '1', 'review', 'local', 'pending', '2026-01-02'),
+			('r2', 'a', 's2', '2', 'review', 'local', 'pending', '2026-01-02'),
+			('r3', 'a', 's3', '3', 'review', 'local', 'resolved', '2026-01-03'),
+			('r4', 'b', 's4', '4', 'review', 'local', 'pending', '2026-01-04');
+		INSERT INTO agent_questions (id, origin, ref_id, status, created_at, questions_json) VALUES
+			('q1', 'goal', 'a', 'pending', '2026-01-02', 'bad'),
+			('q2', 'goal', 'a', 'pending', '2026-01-02', '[]'),
+			('q3', 'goal', 'a', 'answered', '2026-01-03', 'bad'),
+			('q4', 'schedule', 'a', 'pending', '2026-01-04', 'bad'),
+			('q5', 'goal', 'b', 'pending', '2026-01-05', 'bad'),
+			('q6', 'goal', 'c', 'pending', '2026-01-06', '[]'),
+			('q7', 'goal', 'a', 'pending', '2026-01-01', 'bad');`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ignore stale, unrelated and filtered-out questions, even if corrupt.
+	got, err := db.ListGoalsWithBadges(ctx, "active")
+	if err != nil || len(got) != 2 {
+		t.Fatalf("active list: %d goals, %v", len(got), err)
+	}
+	c, a := got[0], got[1]
+	if c.ID != "c" || c.OpenActionItems != 0 || c.PendingRateLimit != nil ||
+		c.PendingQuestion == nil || c.PendingQuestion.ID != "q6" {
+		t.Fatalf("first item: %+v", c)
+	}
+	if a.ID != "a" || a.OpenActionItems != 2 || a.PendingRateLimit == nil ||
+		a.PendingRateLimit.ID != "r2" || a.PendingQuestion == nil || a.PendingQuestion.ID != "q2" {
+		t.Fatalf("second item: %+v", a)
+	}
+
+	// With two corrupt winners, the newest goal's error should surface first.
+	if _, err := db.db.ExecContext(ctx, "UPDATE agent_questions SET questions_json = 'bad' WHERE id = 'q2'"); err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []string{"", "paused"} {
+		if partial, err := db.ListGoalsWithBadges(ctx, status); err == nil || !strings.Contains(err.Error(), "q5") || partial != nil {
+			t.Fatalf("status %q: %d partial goals, error %v", status, len(partial), err)
+		}
+	}
+	if _, err := db.db.ExecContext(ctx, "UPDATE agent_questions SET questions_json = '[]' WHERE id = 'q5'"); err != nil {
+		t.Fatal(err)
+	}
+	one, err := db.ListGoalsWithBadges(ctx, "paused")
+	if err != nil || len(one) != 1 || one[0].ID != "b" || one[0].OpenActionItems != 1 ||
+		one[0].PendingRateLimit == nil || one[0].PendingRateLimit.ID != "r4" ||
+		one[0].PendingQuestion == nil || one[0].PendingQuestion.ID != "q5" {
+		t.Fatalf("singleton: %+v, %v", one, err)
+	}
+}
+
+func TestListGoalsWithBadgesRejectsAmbiguousIDs(t *testing.T) {
+	db := openGoalStore(t)
+	ctx := context.Background()
+	// SQLite distinguishes a blob from text even when both scan to the same Go string.
+	if _, err := db.db.ExecContext(ctx, `INSERT INTO goals (id, title, lead_agent, status) VALUES
+		('a', 'A', 'atlas', 'done'), (X'61', 'B', 'atlas', 'active'),
+		(CAST(X'FF' AS TEXT), 'C', 'atlas', 'paused')`); err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []string{"active", "paused", ""} {
+		if got, err := db.ListGoalsWithBadges(ctx, status); err == nil || got != nil {
+			t.Fatalf("status %q: %d goals, error %v", status, len(got), err)
+		}
+	}
+}
+
+func TestListGoalsWithBadgesWhileWriting(t *testing.T) {
+	db := openGoalStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := db.db.ExecContext(ctx, "INSERT INTO goals(id,title,lead_agent) VALUES ('g','Test','atlas')"); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := db.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback()
+	if _, err := writer.ExecContext(ctx, "INSERT INTO goal_action_items(id,goal_id,title,status) VALUES ('a','g','A','open')"); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int) {
+		t.Helper()
+		got, err := db.ListGoalsWithBadges(ctx, "")
+		if err != nil || len(got) != 1 || got[0].OpenActionItems != want {
+			t.Fatalf("want %d open: %+v, %v", want, got, err)
+		}
+	}
+	check(0)
+	if err := writer.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
+	cancel()
+	if partial, err := db.ListGoalsWithBadges(ctx, ""); !errors.Is(err, context.Canceled) || partial != nil {
+		t.Fatalf("canceled read: %+v, %v", partial, err)
+	}
 }
 
 func TestGoalCRUDAndDueReviews(t *testing.T) {

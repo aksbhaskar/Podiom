@@ -182,29 +182,23 @@ func (s *Server) handleGoals(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		goals, err := s.core.ListGoals(r.Context(), strings.TrimSpace(r.URL.Query().Get("status")))
+		goals, err := s.core.ListGoalsWithBadges(r.Context(), strings.TrimSpace(r.URL.Query().Get("status")))
 		if err != nil {
 			writeJSON(w, nil, err)
 			return
 		}
 		items := make([]goalListItem, 0, len(goals))
 		for _, g := range goals {
-			pending, err := s.core.PendingGoalRateLimit(r.Context(), g.ID)
-			if err != nil {
+			usage := s.goalUsageEstimate(r.Context(), g.ID)
+			// Usage is best effort, but cancellation should stop the list.
+			if err := r.Context().Err(); err != nil {
 				writeJSON(w, nil, err)
 				return
 			}
-			question, err := s.core.PendingAgentQuestion(r.Context(), store.AgentQuestionGoal, g.ID)
-			if err != nil {
-				writeJSON(w, nil, err)
-				return
-			}
-			openActions, err := s.core.CountOpenGoalActionItems(r.Context(), g.ID)
-			if err != nil {
-				writeJSON(w, nil, err)
-				return
-			}
-			items = append(items, goalListItem{Goal: g, PendingRateLimit: pending, PendingQuestion: question, OpenActionItems: openActions, Usage: s.goalUsageEstimate(r.Context(), g.ID)})
+			items = append(items, goalListItem{
+				Goal: g.Goal, PendingRateLimit: g.PendingRateLimit, PendingQuestion: g.PendingQuestion,
+				OpenActionItems: g.OpenActionItems, Usage: usage,
+			})
 		}
 		writeJSON(w, items, nil)
 	case http.MethodPost:
